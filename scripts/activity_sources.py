@@ -4,7 +4,12 @@ from collections import Counter
 from datetime import date, timedelta
 from html.parser import HTMLParser
 import json
+import os
 import re
+import subprocess
+import tempfile
+import time
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
@@ -17,16 +22,74 @@ WAKA_EXCLUDE = {
 }
 
 
+HTTP_RETRY_DELAYS = (3, 10)
+WAKA_RETRY_DELAYS = (5, 15, 30)
+
+
+class WakaTimePending(ValueError):
+    pass
+
+
+def error_detail(error):
+    """Describe failures without logging request bodies, URLs or credentials."""
+    if isinstance(error, HTTPError):
+        detail = f"HTTP {error.code}"
+        for header in ("Retry-After", "X-RateLimit-Remaining", "X-RateLimit-Reset"):
+            value = error.headers.get(header, "") if error.headers else ""
+            if value.isascii() and value.isdecimal():
+                detail += f", {header}={value}"
+        return detail
+    if isinstance(error, WakaTimePending):
+        return "all-time statistics are pending"
+    if isinstance(error, subprocess.TimeoutExpired):
+        return "Git fetch timed out"
+    if isinstance(error, subprocess.CalledProcessError):
+        return f"Git exited with status {error.returncode}"
+    return type(error).__name__
+
+
+def retry_delay(error, delay):
+    if isinstance(error, HTTPError):
+        # Do not keep hitting a depleted primary rate limit.
+        if error.headers and error.headers.get("X-RateLimit-Remaining") == "0":
+            return None
+        retry_after = error.headers.get("Retry-After", "") if error.headers else ""
+        if error.code not in (408, 429, 500, 502, 503, 504) and not (
+            error.code == 403 and retry_after
+        ):
+            return None
+        if retry_after:
+            # A long or date-form delay is better left to the next scheduled run.
+            if not (retry_after.isascii() and retry_after.isdecimal()):
+                return None
+            if len(retry_after) > 2 or int(retry_after) > 30:
+                return None
+            return max(delay, int(retry_after))
+    return delay
+
+
 def request(url, query=None):
     headers = {"User-Agent": "qu1nel-profile-activity/1.0"}
     body = None
     if query is not None:
         body = json.dumps({"query": query}).encode()
         headers.update({"Content-Type": "application/json", "Referer": f"https://leetcode.com/u/{USER}/"})
-    with urlopen(Request(url, data=body, headers=headers), timeout=20) as response:
-        if response.status != 200:
-            raise ValueError(f"Unexpected HTTP status {response.status}")
-        return response.read().decode("utf-8")
+    for attempt in range(len(HTTP_RETRY_DELAYS) + 1):
+        try:
+            with urlopen(Request(url, data=body, headers=headers), timeout=20) as response:
+                if response.status == 202 and url.startswith("https://wakatime.com/"):
+                    raise WakaTimePending()
+                if response.status != 200:
+                    raise ValueError(f"Unexpected HTTP status {response.status}")
+                return response.read().decode("utf-8")
+        except (URLError, TimeoutError) as error:
+            if attempt == len(HTTP_RETRY_DELAYS):
+                raise
+            delay = retry_delay(error, HTTP_RETRY_DELAYS[attempt])
+            if delay is None:
+                raise
+            print(f"HTTP request: {error_detail(error)}; retrying in {delay}s.", flush=True)
+            time.sleep(delay)
 
 
 def count(value):
@@ -36,9 +99,18 @@ def count(value):
 
 
 def wakatime():
-    data = json.loads(request(f"https://wakatime.com/api/v1/users/{USER}/stats"))["data"]
-    if data["range"] != "all_time" or not data["is_up_to_date"]:
-        raise ValueError("All-time WakaTime statistics are pending")
+    for attempt in range(len(WAKA_RETRY_DELAYS) + 1):
+        try:
+            data = json.loads(request(f"https://wakatime.com/api/v1/users/{USER}/stats"))["data"]
+            if data is None or data.get("range") != "all_time" or data.get("is_up_to_date") is not True:
+                raise WakaTimePending()
+            break
+        except WakaTimePending:
+            if attempt == len(WAKA_RETRY_DELAYS):
+                raise
+            delay = WAKA_RETRY_DELAYS[attempt]
+            print(f"WakaTime: statistics are pending; retrying in {delay}s.", flush=True)
+            time.sleep(delay)
     languages = [
         (item["name"], count(item["hours"]) * 60 + count(item["minutes"]))
         for item in data["languages"]
@@ -121,12 +193,38 @@ def codewars():
     return data["ranks"]["overall"]["name"], count(data["codeChallenges"]["totalCompleted"]), count(data["honor"])
 
 
+def euler_git_paths():
+    """Read the public default branch via Git if the REST API is unavailable."""
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+    with tempfile.TemporaryDirectory() as directory:
+        subprocess.run(
+            ["git", "clone", "--quiet", "--depth=1", "--filter=blob:none",
+             "--no-checkout", "--", f"https://github.com/{USER}/ProjectEuler.git", "repo"],
+            cwd=directory, env=env, timeout=45, check=True, capture_output=True,
+        )
+        tree = subprocess.run(
+            ["git", "ls-tree", "-r", "-z", "HEAD"], cwd=os.path.join(directory, "repo"),
+            env=env, timeout=15, check=True, capture_output=True,
+        ).stdout.decode("utf-8")
+    paths = set()
+    for entry in tree.split("\0"):
+        if entry:
+            metadata, path = entry.split("\t", 1)
+            if metadata.split()[1] == "blob":
+                paths.add(path)
+    return paths
+
+
 def euler():
     url = f"{GITHUB_API}/repos/{USER}/ProjectEuler/git/trees/HEAD?recursive=1"
-    data = json.loads(request(url))
-    if data["truncated"]:
-        raise ValueError("ProjectEuler tree was truncated")
-    paths = {item["path"] for item in data["tree"] if item["type"] == "blob"}
+    try:
+        data = json.loads(request(url))
+        if data["truncated"]:
+            raise ValueError("ProjectEuler tree was truncated")
+        paths = {item["path"] for item in data["tree"] if item["type"] == "blob"}
+    except (URLError, TimeoutError, ValueError, KeyError) as error:
+        print(f"Project Euler: REST tree unavailable ({error_detail(error)}); trying public Git.", flush=True)
+        paths = euler_git_paths()
     problems = set()
     for path in paths:
         match = re.fullmatch(r"(Solutions/Problem(\d+))/(?:[^/]+/)*solution_[^/]+\.\w+", path)

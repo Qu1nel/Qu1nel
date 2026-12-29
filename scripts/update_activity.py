@@ -7,6 +7,7 @@ from math import tau
 from pathlib import Path
 import argparse
 import os
+import subprocess
 import tempfile
 
 import activity_sources as sources
@@ -188,9 +189,9 @@ def refresh(destination, checked):
         try:
             data = fetch()
             images = {theme: render(data, palette, checked) for theme, palette in PALETTES.items()}
-        except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
+        except (OSError, ValueError, KeyError, TypeError, IndexError, subprocess.SubprocessError) as error:
             prefix = "::warning::" if os.environ.get("GITHUB_ACTIONS") else ""
-            print(f"{prefix}{name}: keeping previous cards ({type(error).__name__}).", flush=True)
+            print(f"{prefix}{name}: keeping previous cards ({sources.error_detail(error)}).", flush=True)
             continue
         # Complete both renders before replacing either file. Git publishes both in one commit.
         with tempfile.TemporaryDirectory(dir=destination) as staging:
